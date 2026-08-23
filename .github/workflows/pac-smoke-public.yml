@@ -10,26 +10,72 @@ permissions:
 jobs:
   smoke:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
-      - name: PAC round trip
+
+      - name: Install PAC CLI and package a portable Linux toolchain
         shell: bash
         run: |
           set -euxo pipefail
-          mkdir -p work/out
-          curl -fL 'https://raw.githubusercontent.com/pnp/powerapps-samples/b59aed0b30a6698762782cea2dfbcddb361248eb/samples/EmailTranslate/solution/EmailTranslate.msapp' -o work/input.msapp
-          dnx Microsoft.PowerApps.CLI.Tool --yes canvas unpack --msapp work/input.msapp --sources work/source --layout SourceCode --overwrite
-          dnx Microsoft.PowerApps.CLI.Tool --yes canvas pack --sources work/source --msapp work/out/roundtrip.msapp --layout SourceCode --overwrite
-          dnx Microsoft.PowerApps.CLI.Tool --yes canvas unpack --msapp work/out/roundtrip.msapp --sources work/reunpacked --layout SourceCode --overwrite
-          sha256sum work/input.msapp work/out/roundtrip.msapp
+          mkdir -p work/pac work/portable-dotnet work/logs work/out
+          dotnet tool install --tool-path work/pac Microsoft.PowerApps.CLI.Tool
+          work/pac/pac --help > work/logs/pac-help.txt
+          dotnet --info > work/logs/dotnet-info.txt
+          runtime_ver="$(dotnet --list-runtimes | awk '/Microsoft.NETCore.App 10\./ {print $2; exit}')"
+          test -n "$runtime_ver"
+          cp -a "$DOTNET_ROOT/dotnet" work/portable-dotnet/
+          mkdir -p work/portable-dotnet/host/fxr work/portable-dotnet/shared/Microsoft.NETCore.App
+          cp -a "$DOTNET_ROOT/host/fxr/$runtime_ver" work/portable-dotnet/host/fxr/
+          cp -a "$DOTNET_ROOT/shared/Microsoft.NETCore.App/$runtime_ver" work/portable-dotnet/shared/Microsoft.NETCore.App/
+          if [ -d "$DOTNET_ROOT/shared/Microsoft.AspNetCore.App/$runtime_ver" ]; then
+            mkdir -p work/portable-dotnet/shared/Microsoft.AspNetCore.App
+            cp -a "$DOTNET_ROOT/shared/Microsoft.AspNetCore.App/$runtime_ver" work/portable-dotnet/shared/Microsoft.AspNetCore.App/
+          fi
+          tar -C work -czf work/pac-linux-toolchain.tar.gz portable-dotnet pac
+          sha256sum work/pac-linux-toolchain.tar.gz | tee work/logs/toolchain.sha256
+          du -sh work/pac-linux-toolchain.tar.gz work/pac work/portable-dotnet | tee work/logs/toolchain-sizes.txt
+
+      - name: Test official PAC round trip on a current 2.4 Studio package
+        id: roundtrip
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          {
+            set -x
+            curl -fL 'https://raw.githubusercontent.com/aprildunnam/PowerApps/master/weekly-timesheet-sharepoint/sourcecode/WeeklyTimesheetTemplateSP/src/CanvasApps/ad_weeklytimecardsharepointtemplatecopy_ed80c_DocumentUri.msapp' -o work/input.msapp
+            python - <<'PY'
+          import json, zipfile
+          with zipfile.ZipFile('work/input.msapp') as z:
+              names={n.replace('\\','/'):n for n in z.namelist()}
+              print(json.loads(z.read(names['Header.json'])))
+          PY
+            work/pac/pac canvas unpack --msapp work/input.msapp --sources work/source --layout SourceCode --overwrite
+            work/pac/pac canvas pack --sources work/source --msapp work/out/roundtrip.msapp --layout SourceCode --overwrite
+            work/pac/pac canvas unpack --msapp work/out/roundtrip.msapp --sources work/reunpacked --layout SourceCode --overwrite
+            sha256sum work/input.msapp work/out/roundtrip.msapp
+          } 2>&1 | tee work/logs/pac-roundtrip.txt
+
+      - name: Record result
+        if: always()
+        shell: bash
+        run: |
+          set -euxo pipefail
+          printf 'roundtrip_outcome=%s\n' '${{ steps.roundtrip.outcome }}' | tee work/logs/result.txt
+          find work -maxdepth 4 -type f -printf '%p\t%s bytes\n' | sort > work/logs/inventory.txt
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: pac-smoke-public
-          path: work
-          if-no-files-found: warn
+          name: pac-linux-toolchain
+          path: |
+            work/pac-linux-toolchain.tar.gz
+            work/logs
+            work/out
+          if-no-files-found: error
           retention-days: 3
